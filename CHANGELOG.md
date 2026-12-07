@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.7.1 (2026-12-07)
 
 ### Fixed
 - Pass-through WebSockets from a `--cors` page opened through a connected machine were refused with a 403 in
