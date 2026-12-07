@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import net from "node:net";
+import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 
 // A sender and two receivers (admin, viewer) in separate state dirs. `hub:manual` stands in for the
@@ -37,6 +38,30 @@ const request = (
         res.on("end", () => resolve({ status: res.statusCode!, body, headers: res.headers }));
       }
     );
+    req.on("timeout", () => req.destroy(new Error("timeout")));
+    req.on("error", reject);
+    req.end();
+  });
+
+/** A WebSocket handshake as a browser sends it: Origin, and no Sec-Fetch-* (Chromium leaves those off WebSockets). */
+const upgrade = (port: number, host: string, urlPath: string, headers: Record<string, string>): Promise<{ status: number }> =>
+  new Promise((resolve, reject) => {
+    const req = http.request({
+      host: "127.0.0.1",
+      port,
+      path: urlPath,
+      headers: { Host: host, Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": crypto.randomBytes(16).toString("base64"), ...headers },
+      timeout: 5000,
+      agent: false,
+    });
+    req.on("upgrade", (res, socket) => {
+      socket.destroy();
+      resolve({ status: res.statusCode! });
+    });
+    req.on("response", (res) => {
+      res.resume();
+      resolve({ status: res.statusCode! });
+    });
     req.on("timeout", () => req.destroy(new Error("timeout")));
     req.on("error", reject);
     req.end();
@@ -78,6 +103,13 @@ test("remote pass-through: a --cors page's localhost:<port> calls reach the send
     const signedIn = /(^|;\s*)sid=s3cret/.test(String(req.headers.cookie || ""));
     res.writeHead(signedIn ? 200 : 401, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ token: signedIn ? "t0k" : null }));
+  });
+  // Its WebSocket endpoint: a bare handshake is enough to tell a 101 from locadot's refusal.
+  const upgrades: http.IncomingHttpHeaders[] = [];
+  api.on("upgrade", (req, socket) => {
+    upgrades.push(req.headers);
+    const accept = crypto.createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.end(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   });
   const web = http.createServer((_req, res) => {
     res.writeHead(200, { "Content-Type": "text/html" });
@@ -131,11 +163,52 @@ test("remote pass-through: a --cors page's localhost:<port> calls reach the send
     assert.equal(seen.at(-1)?.origin, `http://localhost:${webPort}`);
   });
 
+  await t.test("the remote page's WebSocket to the sender's localhost opens, though the receiver rewrote Host on the way", async () => {
+    const page = `app.localhost:${admin.httpPort}`;
+    const before = upgrades.length;
+    const ws = await upgrade(admin.httpPort, page, `/__locadot/x/ws/localhost:${apiPort}/live`, { Origin: `http://${page}` });
+    assert.equal(ws.status, 101);
+    assert.equal(upgrades.length, before + 1);
+    assert.equal(upgrades.at(-1)?.origin, `http://localhost:${webPort}`);
+    // A browser without Sec-Fetch-* on fetch either (older Safari) is judged by its Origin the same way.
+    const plain = await request(admin.httpPort, page, `/__locadot/x/http/localhost:${apiPort}/auth/token`, { headers: { Origin: `http://${page}` } });
+    assert.equal(plain.status, 401, "reaches the API (which wants its cookie)");
+    assert.equal(JSON.parse(plain.body).token, null);
+  });
+
+  await t.test("on <port>.<domain>.localhost, the port behind the --cors mapping, the page's WebSockets pass through too", async () => {
+    const domain = JSON.parse(fs.readFileSync(path.join(admin.home, ".locadot-remotes.json"), "utf8")).remotes.snd.domain;
+    const page = `${webPort}.${domain}.localhost:${admin.httpPort}`;
+    const before = upgrades.length;
+    const ws = await upgrade(admin.httpPort, page, `/__locadot/x/ws/localhost:${apiPort}/live`, { Origin: `http://${page}` });
+    assert.equal(ws.status, 101);
+    assert.equal(upgrades.length, before + 1);
+    assert.equal(upgrades.at(-1)?.origin, `http://localhost:${webPort}`);
+    const evil = await upgrade(admin.httpPort, page, `/__locadot/x/ws/localhost:${apiPort}/live`, { Origin: "https://evil.example" });
+    assert.equal(evil.status, 403);
+    assert.equal(upgrades.length, before + 1);
+  });
+
+  await t.test("another site's WebSocket through the remote page's pass-through is refused", async () => {
+    const before = upgrades.length;
+    const ws = await upgrade(admin.httpPort, `app.localhost:${admin.httpPort}`, `/__locadot/x/ws/localhost:${apiPort}/live`, { Origin: "https://evil.example" });
+    assert.equal(ws.status, 403);
+    // The hub's own name isn't the page either: the receiver's host is.
+    const hub = await upgrade(admin.httpPort, `app.localhost:${admin.httpPort}`, `/__locadot/x/ws/localhost:${apiPort}/live`, { Origin: `http://hub.localhost:${sender.httpPort}` });
+    assert.equal(hub.status, 403);
+    assert.equal(upgrades.length, before);
+    // The sender says why, rather than a silent 403.
+    const logged = new RegExp(`refused pass-through WebSocket for app\\.localhost to ws://localhost:${apiPort}: cross-origin https://evil\\.example`);
+    assert.ok(await waitFor(async () => logged.test(fs.readFileSync(path.join(sender.home, ".locadot.log"), "utf8"))), "refusal is logged");
+  });
+
   await t.test("a viewer can't reach the sender's localhost through the pass-through", async () => {
     const before = seen.length;
     const res = await via(viewer, "/auth/token");
     assert.equal(res.status, 403);
     assert.equal(seen.length, before);
+    const logged = new RegExp(`refused pass-through request for app\\.localhost to http://localhost:${apiPort}: outside the peer's localhost access`);
+    assert.ok(await waitFor(async () => logged.test(fs.readFileSync(path.join(sender.home, ".locadot.log"), "utf8"))), "refusal is logged");
   });
 
   await t.test("nobody reaches the sender's own proxy ports", async () => {

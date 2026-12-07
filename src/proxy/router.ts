@@ -54,7 +54,7 @@ const downStatus = (req: http.IncomingMessage) => (fromTunnel(req) || fromRemote
 /** Resolves a tunnel's public host to its mapping and tags the request, before any routing. */
 const resolveHost = (req: http.IncomingMessage, ctx: RouterContext, hub: HubDecision | undefined) => {
   if (hub?.kind === "app") {
-    tag(req, { host: hub.host, remote: true, secure: ctx.hub!.secure(), peerNames: hub.names, loopback: hub.loopback });
+    tag(req, { host: hub.host, remote: true, secure: ctx.hub!.secure(), peerNames: hub.names, loopback: hub.loopback, pageHost: hub.pageHost });
     return hub.host;
   }
   if (hub?.kind === "panel") {
@@ -68,7 +68,7 @@ const resolveHost = (req: http.IncomingMessage, ctx: RouterContext, hub: HubDeci
   if (hub?.kind === "local") {
     // A port behind a --cors mapping is served as that mapping, cors included.
     const host = hub.host ?? `localhost:${hub.port}`;
-    tag(req, { host, remote: true, secure: ctx.hub!.secure(), peerNames: hub.names, loopback: hub.loopback });
+    tag(req, { host, remote: true, secure: ctx.hub!.secure(), peerNames: hub.names, loopback: hub.loopback, pageHost: hub.pageHost });
     return host;
   }
   const host = hostOf(req);
@@ -100,12 +100,23 @@ const listed = (req: http.IncomingMessage, ctx: RouterContext, entry: HostEntry,
   return isSelfAddress(host) ? undefined : net.isIP(host) ? "open" : "not-self";
 };
 
+/** A header value for the log: printable ASCII only, and short. */
+const loggable = (value: unknown) => String(value).replace(/[^\x20-\x7e]/g, "?").slice(0, 200);
+
 /**
- * Same-origin only, a tunnel visitor may only reach public hosts (see guard.ts), and a peer only its share of localhost,
- * unless the mapping's owner listed the address in `allow`.
+ * Why the pass-through refuses this request, if it does. Same-origin only, a tunnel visitor may only reach public hosts
+ * (see guard.ts), and a peer only its share of localhost, unless the mapping's owner listed the address in `allow`.
  */
-const viaAllowed = (req: http.IncomingMessage, via: Via, allowed: Listed) =>
-  isSameOrigin(req) && (Boolean(allowed) || ((!fromTunnel(req) || isPublicHost(via.host)) && peerMayReach(req, via)));
+const viaRefusal = (req: http.IncomingMessage, via: Via, allowed: Listed): string | undefined => {
+  if (!isSameOrigin(req)) {
+    const origin = req.headers.origin;
+    return origin ? `cross-origin ${loggable(origin)}` : `Sec-Fetch-Site: ${loggable(req.headers["sec-fetch-site"])}`;
+  }
+  if (allowed) return undefined;
+  if (fromTunnel(req) && !isPublicHost(via.host)) return "a tunnel visitor only reaches public hosts";
+  if (!peerMayReach(req, via)) return "outside the peer's localhost access";
+  return undefined;
+};
 
 /**
  * Receiver side: `<sender host>=<our URL for it>` for every mapping of this remote, so a --cors sender rewrites
@@ -227,7 +238,9 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
     if (guard(req, res, host, entry)) return;
     const via = passThrough(req, entry) ? parseVia(req.url) : undefined;
     const allowed = via && listed(req, ctx, entry, via);
-    if (via && !viaAllowed(req, via, allowed)) {
+    const refused = via && viaRefusal(req, via, allowed);
+    if (via && refused) {
+      logger.warn(`refused pass-through request for ${host} to ${viaOrigin(via)}: ${refused}`);
       res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
       res.end(
         `locadot: the pass-through only serves the page's own requests, and only public hosts to shared visitors. ` +
@@ -323,7 +336,8 @@ export function handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: B
   }
   const host = resolveHost(req, ctx, hub);
   try {
-    const entry = hub?.kind === "local" ? localEntry(hub.port) : ctx.lookup(host);
+    // As for requests: a port behind a --cors mapping is that mapping, so its page's pass-through WebSockets work.
+    const entry = hub?.kind === "local" && !hub.host ? localEntry(hub.port) : ctx.lookup(host);
     if (!entry) {
       const local = localTarget(req, ctx, host, hub);
       if (local?.port && canReachLocalhost(local.remote)) {
@@ -351,7 +365,9 @@ export function handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: B
     if (guardUpgrade(req, socket, host, entry)) return;
     const via = passThrough(req, entry) ? parseVia(req.url) : undefined;
     const allowed = via && listed(req, ctx, entry, via);
-    if (via && !viaAllowed(req, via, allowed)) {
+    const refused = via && viaRefusal(req, via, allowed);
+    if (via && refused) {
+      logger.warn(`refused pass-through WebSocket for ${host} to ${viaOrigin(via)}: ${refused}`);
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       return;
     }

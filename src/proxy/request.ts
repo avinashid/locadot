@@ -19,6 +19,11 @@ interface RequestTag {
   peerNames?: Record<string, string>;
   /** Sender side: the peer's pass-through may reach this machine's loopback, except these ports. Absent: not at all. */
   loopback?: number[];
+  /**
+   * Sender side: the receiver's `host[:port]` its browser is on (`X-Original-Host`). The receiver's proxy rewrote Host
+   * to the hub's, so this is what the page's Origin is compared with.
+   */
+  pageHost?: string;
 }
 
 const tags = new WeakMap<http.IncomingMessage, RequestTag>();
@@ -50,6 +55,8 @@ export const peerNamesOf = (req: http.IncomingMessage) => tags.get(req)?.peerNam
 export const loopbackOf = (req: http.IncomingMessage) => tags.get(req)?.loopback;
 
 export const viaOf = (req: http.IncomingMessage) => tags.get(req)?.via;
+
+export const pageHostOf = (req: http.IncomingMessage) => tags.get(req)?.pageHost;
 
 /** Tunnel visitors are on https even though cloudflared talks plain http to us. */
 export const isTls = (req: http.IncomingMessage) =>

@@ -28,6 +28,21 @@ test("isSameOrigin: Sec-Fetch-Site wins, then Origin", () => {
   assert.equal(isSameOrigin(req({})), true);
 });
 
+test("isSameOrigin: through the hub, the Origin is compared with the receiver's host, not the hub's", () => {
+  const { tag } = require("../src/proxy/request");
+  const req = (headers: Record<string, string>) => {
+    const r = { headers: { host: "hub.example.com", ...headers } } as any;
+    tag(r, { remote: true, pageHost: "app.localhost:7777" });
+    return r;
+  };
+  // A WebSocket handshake: Origin only, no Sec-Fetch-*.
+  assert.equal(isSameOrigin(req({ origin: "http://app.localhost:7777" })), true);
+  assert.equal(isSameOrigin(req({ origin: "http://app.localhost" })), false);
+  assert.equal(isSameOrigin(req({ origin: "https://hub.example.com" })), false);
+  assert.equal(isSameOrigin(req({ origin: "https://evil.example" })), false);
+  assert.equal(isSameOrigin(req({ "sec-fetch-site": "same-origin" })), true);
+});
+
 test("isSameSite: subdomains of the site (minus www) only", () => {
   assert.equal(isSameSite("api.signalsant.com", "https://www.signalsant.com"), true);
   assert.equal(isSameSite("signalsant.com:443", "https://signalsant.com"), true);

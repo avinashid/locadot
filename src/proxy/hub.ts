@@ -20,8 +20,8 @@ const RATE_LIMIT_MAX = 20;
 export type HubDecision =
   | { kind: "none" }
   | { kind: "api" }
-  | { kind: "app"; host: string; peer: Peer; names?: Record<string, string>; loopback?: number[] }
-  | { kind: "local"; port: number; peer: Peer; names?: Record<string, string>; host?: string; loopback?: number[] }
+  | { kind: "app"; host: string; peer: Peer; names?: Record<string, string>; loopback?: number[]; pageHost?: string }
+  | { kind: "local"; port: number; peer: Peer; names?: Record<string, string>; host?: string; loopback?: number[]; pageHost?: string }
   | { kind: "dashboard"; peer: Peer; origin: string }
   | { kind: "panel" }
   | { kind: "deny"; status: number; message: string };
@@ -71,6 +71,13 @@ const receiverHost = (req: http.IncomingMessage) => {
   const raw = typeof header === "string" ? header.trim().toLowerCase() : "";
   const match = /^([^:]+)(?::(\d{1,5}))?$/.exec(raw);
   return match && Localhost.isValidLocalhostDomain(match[1]) ? raw : undefined;
+};
+
+/** `X-Original-Host` from the receiver as the page's host, for the pass-through's same-origin check: any `host[:port]`. */
+const pageHost = (req: http.IncomingMessage) => {
+  const header = req.headers["x-original-host"];
+  const raw = typeof header === "string" ? header.trim().toLowerCase() : "";
+  return /^[a-z0-9.-]+(?::\d{1,5})?$/.test(raw) ? raw : undefined;
 };
 
 const MAX_NAMES = 16 * 1024;
@@ -177,7 +184,7 @@ export function classify(
     if (host && names && self && scheme) names[host] = `${scheme}://${self}`;
     stripLocadotHeaders(req);
 
-    return { kind: "local", port, peer, names, host, loopback: opts?.blockedPorts ?? [] };
+    return { kind: "local", port, peer, names, host, loopback: opts?.blockedPorts ?? [], pageHost: pageHost(req) };
   }
 
   const hostHeader = req.headers["x-locadot-host"];
@@ -196,7 +203,7 @@ export function classify(
 
   // A --cors page's pass-through calls to localhost:<port> reach this machine only for peers allowed its localhost.
   const loopback = Links.can(peer, "localhost") && opts?.localhost !== false ? opts?.blockedPorts ?? [] : undefined;
-  return { kind: "app", host, peer, names, loopback };
+  return { kind: "app", host, peer, names, loopback, pageHost: pageHost(req) };
 }
 
 /* ---------- /_locadot/v1 API ---------- */

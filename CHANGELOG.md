@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Pass-through WebSockets from a `--cors` page opened through a connected machine were refused with a 403 in
+  Chromium-based browsers. Browsers don't send `Sec-Fetch-*` on a WebSocket handshake, so the sender compared the
+  page's `Origin` with the hub's name, which never matched. It now judges them against the page's own origin on the
+  receiving machine (`app.localhost`, `<port>.<domain>.localhost`); a page on the hub's name no longer passes. On
+  `<port>.<domain>.localhost` a port behind a `--cors` mapping now gets the pass-through for WebSockets too, as it
+  already did for other requests. The proxy log now says why it refused a pass-through request or WebSocket.
+
 ## 2.7.0 (2026-10-02)
 
 ### Added

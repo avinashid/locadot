@@ -1,4 +1,5 @@
 import http from "http";
+import { pageHostOf } from "./request";
 
 /**
  * --cors pass-through: a page on a --cors domain calls other origins (api.x.com, a CDN's JSON,
@@ -30,6 +31,9 @@ export const viaPath = (url: URL) => `${VIA}${url.protocol.slice(0, -1)}/${url.h
 /**
  * Only the page itself may use the pass-through. A link or form on another site would otherwise
  * turn the proxy into a way to reach any host from the user's machine.
+ *
+ * Browsers don't send Sec-Fetch-* on a WebSocket handshake, so a WebSocket is judged by its Origin. Through the hub
+ * that is the receiver's host (`pageHost`), not the Host this request arrived with.
  */
 export const isSameOrigin = (req: http.IncomingMessage) => {
   const site = req.headers["sec-fetch-site"];
@@ -37,7 +41,7 @@ export const isSameOrigin = (req: http.IncomingMessage) => {
   const origin = req.headers.origin;
   if (!origin) return true;
   try {
-    return new URL(origin).host === req.headers.host;
+    return new URL(origin).host === (pageHostOf(req) ?? req.headers.host);
   } catch {
     return false;
   }
